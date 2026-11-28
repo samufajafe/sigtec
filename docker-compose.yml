@@ -48,14 +48,12 @@ x-pg-base: &pg-base
     -c max_worker_processes=40
     -c max_prepared_transactions=20
     -c archive_mode=on
-    -c archive_command='test ! -f /wal_archive/%f && cp %p /wal_archive/%f.tmp && mv /wal_archive/%f.tmp /wal_archive/%f'
+    -c archive_command='bash /etc/postgresql/archivar_wal.sh %p %f'
     -c archive_timeout=300
     -c hba_file=/etc/postgresql/pg_hba.conf
     -c timezone=America/Costa_Rica
     -c log_timezone=America/Costa_Rica
-  # archive_command: copia a %f.tmp y renombra. Si la copia falla a medias (pasa en
-  # bind mounts de Windows bajo carga: "cp: Cannot allocate memory"), no queda un
-  # archivo parcial con el nombre final que haga fallar "test ! -f" para siempre.
+  # El archivador separa cada clúster por system_identifier y publica por renombre.
   #
   # healthcheck: "healthy" solo cuando el servidor definitivo escucha por TCP (el
   # servidor temporal del init solo usa socket) y el init de SIG-TEC terminó bien
@@ -95,6 +93,7 @@ services:
       - central_data:/var/lib/postgresql/data
       - ./wal_archive/central:/wal_archive
       - ./backups/central:/backups
+      - ./config/archivar_wal.sh:/etc/postgresql/archivar_wal.sh:ro
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./sql:/sigtec/sql:ro
       - ./initdb/00_sigtec_init.sh:/docker-entrypoint-initdb.d/20_sigtec_init.sh:ro
@@ -111,6 +110,7 @@ services:
       - cartago_data:/var/lib/postgresql/data
       - ./wal_archive/cartago:/wal_archive
       - ./backups/cartago:/backups
+      - ./config/archivar_wal.sh:/etc/postgresql/archivar_wal.sh:ro
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./sql:/sigtec/sql:ro
       - ./initdb/00_sigtec_init.sh:/docker-entrypoint-initdb.d/20_sigtec_init.sh:ro
@@ -127,6 +127,7 @@ services:
       - sanjose_data:/var/lib/postgresql/data
       - ./wal_archive/sanjose:/wal_archive
       - ./backups/sanjose:/backups
+      - ./config/archivar_wal.sh:/etc/postgresql/archivar_wal.sh:ro
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./sql:/sigtec/sql:ro
       - ./initdb/00_sigtec_init.sh:/docker-entrypoint-initdb.d/20_sigtec_init.sh:ro
@@ -143,6 +144,7 @@ services:
       - sancarlos_data:/var/lib/postgresql/data
       - ./wal_archive/sancarlos:/wal_archive
       - ./backups/sancarlos:/backups
+      - ./config/archivar_wal.sh:/etc/postgresql/archivar_wal.sh:ro
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./sql:/sigtec/sql:ro
       - ./initdb/00_sigtec_init.sh:/docker-entrypoint-initdb.d/20_sigtec_init.sh:ro
@@ -159,6 +161,7 @@ services:
       - alajuela_data:/var/lib/postgresql/data
       - ./wal_archive/alajuela:/wal_archive
       - ./backups/alajuela:/backups
+      - ./config/archivar_wal.sh:/etc/postgresql/archivar_wal.sh:ro
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./sql:/sigtec/sql:ro
       - ./initdb/00_sigtec_init.sh:/docker-entrypoint-initdb.d/20_sigtec_init.sh:ro
@@ -175,6 +178,7 @@ services:
       - limon_data:/var/lib/postgresql/data
       - ./wal_archive/limon:/wal_archive
       - ./backups/limon:/backups
+      - ./config/archivar_wal.sh:/etc/postgresql/archivar_wal.sh:ro
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./sql:/sigtec/sql:ro
       - ./initdb/00_sigtec_init.sh:/docker-entrypoint-initdb.d/20_sigtec_init.sh:ro

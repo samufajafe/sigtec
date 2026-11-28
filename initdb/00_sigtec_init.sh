@@ -50,6 +50,9 @@ fi
 # Las suscripciones sub_<campus>_estilos necesitan el central encendido:
 # se crean después con scripts/configurar_estilos.sh.
 
+# Comprobantes locales 2PC, fuera de las publicaciones de SIG-TEC.
+"${PSQL[@]}" -f "$SQL_DIR/transacciones/01_comprobantes.sql"
+
 # Marca de init completo: la usa el healthcheck de docker-compose.yml.
 touch "$PGDATA/sigtec_init_ok"
 
