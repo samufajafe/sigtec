@@ -17,6 +17,7 @@ from qgis.core import (
     Qgis,
     QgsCoordinateReferenceSystem,
     QgsDataSourceUri,
+    QgsFieldConstraints,
     QgsDefaultValue,
     QgsMessageLog,
     QgsProject,
@@ -370,6 +371,14 @@ def cargar_capas(sesion, proyecto=None, config=None):
 
         origen = aplicar_estilo(capa, codigo, estilos_bd)
         capa.setCustomProperty(PROP_CAPA, codigo)
+        # El ID global es generado por PostgreSQL al insertar.
+        idx_id = capa.fields().indexOf("id")
+        if idx_id >= 0:
+            capa.setFieldConstraint(
+                idx_id,
+                QgsFieldConstraints.Constraint.ConstraintNotNull,
+                QgsFieldConstraints.ConstraintStrength.ConstraintStrengthSoft,
+            )
 
         if sesion.es_consulta:
             capa.setReadOnly(True)
