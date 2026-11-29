@@ -28,8 +28,8 @@ if ($Destino) {
 } else {
     $versiones = if ($Version) { @($Version) } else { @("QGIS3", "QGIS4") }
     foreach ($v in $versiones) {
-        $perfil = Join-Path $env:APPDATA "QGIS\$v\profiles\$Perfil"
-        if ($Version -or (Test-Path $perfil)) { $carpetas += Join-Path $perfil "python\plugins" }
+        $rutaPerfil = Join-Path $env:APPDATA "QGIS\$v\profiles\$Perfil"
+        if ($Version -or (Test-Path $rutaPerfil)) { $carpetas += Join-Path $rutaPerfil "python\plugins" }
     }
     if ($carpetas.Count -eq 0) {
         $carpetas += Join-Path $env:APPDATA "QGIS\QGIS3\profiles\$Perfil\python\plugins"

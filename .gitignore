@@ -1,6 +1,7 @@
 .env
 wal_archive/
 backups/
+.sigtec/
 __pycache__/
 *.pyc
 *.qgs~

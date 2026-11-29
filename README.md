@@ -6,6 +6,7 @@ Equipo: Samuel · Gabo · Justin — ver [división del trabajo](docs/00_divisio
 
 ## Requisitos
 - Docker Desktop (o Docker Engine + compose v2)
+- Bash (Git Bash en Windows) y Python 3.9+ para el coordinador 2PC
 - QGIS 3.34+ o 4.x (el complemento funciona con ambos)
 - En Windows: clonar con `git config core.autocrlf input` (los `.sh` deben quedar en LF).
 
@@ -33,13 +34,7 @@ powershell -ExecutionPolicy Bypass -File plugin\empaquetar_zip.ps1     # dist\si
 ```
 Activar *SIG-TEC* en *Complementos › Administrar e instalar complementos*. Detalle en [docs/03_plugin_y_estilos.md](docs/03_plugin_y_estilos.md).
 
-> Los scripts de init **solo corren con el volumen vacío**. Si cambian algo en `sql/`, reiniciar desde cero con:
-> `docker compose down -v && rm -rf wal_archive backups && docker compose up -d`
-> Después hay que volver a correr los scripts de configuración de la sección anterior.
->
-> `down -v` no borra `./wal_archive` (es carpeta del host). Si se deja, el clúster nuevo genera WAL con los
-> mismos nombres (`000000010000000000000001`…), el `archive_command` se niega a sobrescribirlos y el archivado
-> queda detenido. Si necesitan conservar ese WAL (pruebas de PITR), muévanlo a otra carpeta en vez de borrarlo.
+> Los scripts de init **solo corren con el volumen vacío**. Para incorporar el módulo de respaldos en volúmenes existentes, aplique el Compose con el mismo proyecto y ejecute la inicialización 2PC de la sección siguiente.
 >
 > Un nodo aparece `healthy` solo cuando terminó su init completo. Si queda `unhealthy`, revisar `docker logs pg-<nodo>`.
 
@@ -60,10 +55,46 @@ Prueba rápida de login:
 psql -h localhost -p 5440 -U sigtec_login -d sigtec -c "SELECT * FROM auth.fn_login('editor_sancarlos','Tec2026!')"
 ```
 
-Crear un usuario nuevo (central + nodo de su campus):
+Este comando crea un usuario por 2PC en el central y su campus.
 ```bash
 ./scripts/crear_usuario.sh samuel 'MiClave1!' sancarlos editor "Samuel ..."
 ```
+
+Use la entrada estándar para introducir la clave.
+
+```bash
+read -rs -p "Clave SIG-TEC: " clave; printf '\n'
+printf '%s' "$clave" | bash scripts/crear_usuario.sh samuel --stdin sancarlos editor "Samuel ..."
+unset clave
+```
+
+## Transacciones, respaldos y recuperación
+
+Ejecute estos comandos desde Git Bash o Bash en la raíz del repositorio.
+
+```bash
+docker compose up -d --wait                         # use el proyecto Compose original
+bash scripts/recuperar_2pc.sh inicializar           # registra el diario y los seis clústeres
+bash scripts/recuperar_2pc.sh registro
+bash scripts/recuperar_2pc.sh pendientes
+bash scripts/recuperar_2pc.sh resolver todos
+bash scripts/respaldos/respaldo_logico.sh todos
+bash scripts/respaldos/respaldo_logico.sh sancarlos --esquema sancarlos
+bash scripts/respaldos/respaldo_logico.sh sancarlos --listar
+bash scripts/respaldos/restaurar_logico.sh sancarlos "$ID_LOGICO"
+bash scripts/respaldos/verificar_wal.sh todos --rotar
+bash scripts/respaldos/respaldo_fisico.sh todos
+bash scripts/respaldos/respaldo_fisico.sh sancarlos --verificar "$ID_FISICO"
+bash scripts/respaldos/recuperar_pitr.sh aislar sancarlos "$ID_FISICO" "$FECHA_ISO_CON_ZONA" "$TIMELINE"
+bash scripts/respaldos/resincronizar_nodo.sh --verificar
+bash scripts/respaldos/inventario.sh
+```
+
+Los respaldos imprimen `nodo id`. Elija el ID, una fecha posterior al respaldo físico con WAL disponible y la timeline registrada. Con el registro de instalación disponible, PITR puede aislar una copia con el nodo original detenido. Promueva y sustituya por separado durante mantenimiento. La sustitución y la resincronización bloquean conexiones ordinarias hasta concluir su validación.
+
+Conserve el directorio de estado original. `SIGTEC_ESTADO` permite definirlo antes de vincular por primera vez el despliegue. Un directorio vacío o ajeno no puede administrar nodos ya vinculados. Si se interrumpe el mantenimiento, consulte `bash scripts/recuperar_2pc.sh recuperacion estado` y use `reanudar --confirmar <nodo>` según la guía.
+
+Los comandos de operación, la preparación de un laboratorio identificado para las pruebas y la recuperación de incidentes están en [Transacciones, respaldos y recuperación](docs/04_transacciones_respaldos.md). Consulte también el [informe integrado](docs/05_informe_final.md) y el [guion del video](docs/06_guion_video.md).
 
 ## Estructura
 ```
@@ -82,8 +113,9 @@ plugin/                   (Samuel) complemento PyQGIS
   *.ps1                     instalar en el perfil de QGIS / generar el .zip
 scripts/                  verificar_nodos, crear_usuario, configurar_estilos, publicar_estilos,
                           configurar_replicacion
-scripts/pruebas/          (Gabo) pruebas de replicación, vistas y permisos
-scripts/respaldos/        (Justin) pg_dump, pg_basebackup, PITR
+scripts/pruebas/          replicación, vistas, permisos, respaldos, 2PC e integración
+scripts/respaldos/        (Justin) respaldo lógico/físico, WAL, PITR y resincronización
+scripts/transacciones/   (Justin) coordinador 2PC y diario local de decisiones
 docs/                     arquitectura y documentación
 ```
 
