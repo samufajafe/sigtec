@@ -2,19 +2,19 @@
 """Coordinador 2PC de auth.usuario y el rol de acceso del campus."""
 import argparse
 import contextlib
+from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
 import subprocess
 import sys
+import time
 import uuid
 
-RAIZ = Path(__file__).resolve().parents[2]
-ESTADO = RAIZ / ".sigtec"
-CAMPUS = ("cartago", "sanjose", "sancarlos", "alajuela", "limon")
-NODOS = ("central", *CAMPUS)
+from entorno_sigtec import CAMPUS, ESTADO, NODOS, Error, laboratorio, pg
+import instalacion
+import administracion
 GRUPOS = {"editor": "sigtec_editor", "consulta": "sigtec_lectura"}
 FINAL = ("COMMITTED", "ROLLED_BACK")
 OCULTAR_SQL = """
@@ -27,10 +27,6 @@ SET log_min_duration_sample = -1;
 SET log_transaction_sample_rate = 0;
 SET track_activities = off;
 """
-
-
-class Error(RuntimeError):
-    pass
 
 
 @contextlib.contextmanager
@@ -78,35 +74,21 @@ def conectar():
             estado TEXT NOT NULL,
             PRIMARY KEY(id,nodo)
         );
+        CREATE TABLE IF NOT EXISTS instalacion (
+            unica INTEGER PRIMARY KEY CHECK (unica=1),
+            despliegue TEXT NOT NULL,
+            directorio TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS nodo_administrado (
+            nodo TEXT PRIMARY KEY,
+            metadatos TEXT NOT NULL
+        );
         CREATE TRIGGER IF NOT EXISTS decision_inmutable
         BEFORE UPDATE OF decision ON operacion
         WHEN OLD.decision IS NOT NULL AND NEW.decision IS NOT OLD.decision
         BEGIN SELECT RAISE(ABORT, 'decisión inmutable'); END;
     """)
     return bd
-
-
-def docker(args, entrada=None, tiempo=20):
-    return subprocess.run(
-        ["docker", *args], input=entrada, capture_output=True,
-        timeout=tiempo, check=True,
-        env={**os.environ, "MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"},
-    ).stdout.decode("utf-8").strip()
-
-
-def pg(nodo, orden, copia=None):
-    cont, puerto, usuario, base = copia or (f"pg-{nodo}", "5432", "", "")
-    try:
-        return docker(["exec", "-i", cont, "bash", "-c",
-                       'export PGOPTIONS="-c statement_timeout=10000 -c lock_timeout=5000" PGCLIENTENCODING=UTF8; '
-                       'exec psql -XqtA -v ON_ERROR_STOP=1 -p "$1" '
-                       '-U "${2:-$POSTGRES_USER}" -d "${3:-$POSTGRES_DB}"',
-                       "--", puerto, usuario, base], orden.encode("utf-8"))
-    except subprocess.TimeoutExpired:
-        raise Error(f"{nodo}: timeout de psql") from None
-    except subprocess.CalledProcessError as exc:
-        # Una excepción de psql puede contener el SQL con datos confidenciales.
-        raise Error(f"{nodo}: Docker/psql rechazó la operación (salida {exc.returncode})") from None
 
 
 def literal(valor):
@@ -158,14 +140,14 @@ def preparar(op, nodo, gid, clave, fallo):
         )
     if nodo != "central" and fallo == "fallo-segundo":
         operacion = "SELECT 1/0;"
-    pg(nodo, OCULTAR_SQL + "SET synchronous_commit = on;\n" + bloquear_gid(gid) + f"""
+    pg(nodo, "\\set VERBOSITY sqlstate\n" + OCULTAR_SQL + "SET synchronous_commit = on;\n" + bloquear_gid(gid) + f"""
 BEGIN;
 DO $$ BEGIN
     IF current_setting('fsync') <> 'on' OR current_setting('max_prepared_transactions')::int = 0 THEN
         RAISE EXCEPTION 'El participante no admite preparación durable';
     END IF;
     IF EXISTS (SELECT FROM transacciones.cancelacion WHERE gid='{gid}') THEN
-        RAISE EXCEPTION 'Preparación cancelada';
+        RAISE EXCEPTION USING ERRCODE='PTC01', MESSAGE='Preparación cancelada';
     END IF;
 END $$;
 {operacion}
@@ -277,7 +259,7 @@ def crear(bd, args):
     if fallo:
         laboratorio()
         if fallo not in {"fallo-segundo", "antes-decision", "tras-decision",
-                         "tras-primer-commit", "perder-respuesta"}:
+                         "tras-primer-commit", "perder-respuesta", "antes-segundo", "pausa-crear"}:
             raise Error("Punto de fallo desconocido")
     tx = uuid.uuid4().hex
     op = {"usuario": usuario, "campus": campus, "rol": args.rol, "nombre": args.nombre}
@@ -303,9 +285,14 @@ def crear(bd, args):
         bd.executemany("INSERT INTO participante(id,nodo,gid,estado) VALUES (?,?,?,?)", filas)
     print(f"Transacción {tx}", flush=True)
     cambiar(bd, tx, "PREPARING")
+    if fallo == "pausa-crear":
+        print("Pausa de concurrencia", flush=True)
+        time.sleep(15)
     try:
         for _, nodo, gid, _ in filas:
             marcar(bd, tx, nodo, "PREPARING")
+            if nodo != "central" and fallo == "antes-segundo":
+                os._exit(75)
             preparar(op, nodo, gid, clave, fallo)
             marcar(bd, tx, nodo, "PREPARED")
             print(f"{nodo} PREPARED", flush=True)
@@ -323,17 +310,12 @@ def crear(bd, args):
     resolver(bd, tx, fallo)
 
 
-def laboratorio():
-    for nodo in NODOS:
-        etiqueta = docker(["inspect", "-f", '{{index .Config.Labels "com.docker.compose.project"}}', f"pg-{nodo}"])
-        if etiqueta != "sigtec-respaldos-lab":
-            raise Error("La inyección de fallos solo está disponible en sigtec-respaldos-lab")
-
-
-def desconocidas(bd, exigir_vacio=False):
+def desconocidas(bd, exigir_vacio=False, omitir=None):
     conocidas = {(r["nodo"], r["gid"]) for r in bd.execute("SELECT nodo,gid FROM participante")}
     problemas = []
     for nodo in NODOS:
+        if nodo == omitir:
+            continue
         try:
             gids = pg(nodo, "SELECT gid FROM pg_prepared_xacts ORDER BY gid;")
         except Error as exc:
@@ -374,12 +356,18 @@ def inspeccionar(bd, tx):
         raise Error("; ".join(problemas))
 
 
-def auditar(bd, nodo_recuperado=None, copia=None):
-    problemas = desconocidas(bd, exigir_vacio=True)
+def auditar(bd, nodo_recuperado=None, copia=None, original_disponible=True):
+    problemas = desconocidas(bd, exigir_vacio=True,
+                             omitir=None if original_disponible else nodo_recuperado)
     conocidos = {(r["nodo"], r["gid"]) for r in bd.execute("SELECT nodo,gid FROM participante")}
+
+    def destinos(nodo):
+        if nodo != nodo_recuperado:
+            return (None,)
+        return (None, copia) if original_disponible else (copia,)
+
     for nodo in NODOS:
-        destinos = (None, copia) if nodo == nodo_recuperado else (None,)
-        for destino in destinos:
+        for destino in destinos(nodo):
             try:
                 recibos = pg(nodo, "SELECT gid FROM transacciones.comprobante ORDER BY gid;", destino)
                 for gid in recibos.splitlines():
@@ -393,8 +381,7 @@ def auditar(bd, nodo_recuperado=None, copia=None):
             continue
         for p in participantes(bd, op["id"]):
             nodo, gid = p["nodo"], p["gid"]
-            destinos = (None, copia) if nodo == nodo_recuperado else (None,)
-            for destino in destinos:
+            for destino in destinos(nodo):
                 try:
                     preparado, recibo, _, coincide = estado_pg(op, nodo, gid, destino)
                     if preparado or recibo != (op["decision"] == "COMMIT") or (recibo and not coincide):
@@ -405,7 +392,7 @@ def auditar(bd, nodo_recuperado=None, copia=None):
         raise Error("\n".join(problemas))
 
 
-def reconciliar(nodo_recuperado, copia):
+def reconciliar(nodo_recuperado, copia, original_disponible=True):
     # Compara también usuarios de antes de incorporar 2PC. Los hashes se
     # comparan en memoria sin escribirlos en el diario ni en las evidencias.
     campos = "username,password_hash,nombre_completo,correo,campus_id,rol,activo"
@@ -419,6 +406,8 @@ SELECT to_json(r) FROM (
     ORDER BY u.rolname,g.rolname
 ) r;"""
     for nodo in NODOS:
+        if nodo != nodo_recuperado or not original_disponible:
+            continue
         consulta = central if nodo == "central" else roles
         activo = pg(nodo, consulta)
         if nodo == nodo_recuperado and activo != pg(nodo, consulta, copia):
@@ -430,63 +419,47 @@ SELECT to_json(r) FROM (
             cambios = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
             raise Error(f"{nodo}: usuarios/grupos distintos en PITR: {', '.join(cambios)}")
     esperado = {n: set() for n in CAMPUS}
+    def extremo(nodo):
+        return copia if nodo == nodo_recuperado and not original_disponible else None
+
     usuarios = pg("central", "SELECT u.username || '|' || c.codigo || '|' || u.rol "
-                             "FROM auth.usuario u JOIN sig.campus c USING (campus_id);")
+                             "FROM auth.usuario u JOIN sig.campus c USING (campus_id);", extremo("central"))
     for fila in usuarios.splitlines():
         usuario, campus, rol = fila.split("|")
         esperado[campus].add((usuario, GRUPOS[rol]))
     for nodo in CAMPUS:
-        actuales = {(r["rolname"], r["grupo"]) for r in map(json.loads, pg(nodo, roles).splitlines())}
+        actuales = {(r["rolname"], r["grupo"])
+                    for r in map(json.loads, pg(nodo, roles, extremo(nodo)).splitlines())}
         diferencia = esperado[nodo] ^ actuales
         if diferencia:
             raise Error(f"{nodo}: usuarios centrales y roles difieren: {sorted(diferencia)}")
 
 
-def mantenimiento(bd, args):
-    nodo, cont, usr, base, diario = args.datos
-    if not re.fullmatch(r"sigtec-pitr-[a-f0-9]{16}", cont) or nodo not in NODOS:
-        raise Error("Identidad de la copia aislada inválida")
-    if args.confirmar != nodo or not args.escrituras_detenidas:
-        raise Error("Confirme el nodo y detenga las escrituras")
-    etiquetas = json.loads(docker(["inspect", "-f", "{{json .Config.Labels}}", cont]))
-    if (etiquetas.get("sigtec.operacion") != "pitr" or etiquetas.get("sigtec.nodo") != nodo
-            or etiquetas.get("sigtec.usuario") != usr or etiquetas.get("sigtec.base") != base
-            or docker(["inspect", "-f", "{{.HostConfig.NetworkMode}}", cont]) != "none"):
-        raise Error("La copia no es una recuperación aislada de este nodo")
-    copia = (cont, "55432", usr, base)
-    if pg(nodo, "SELECT pg_is_in_recovery();", copia) != "f":
-        raise Error("La copia todavía está en recuperación")
-    if pg(nodo, "SELECT gid FROM pg_prepared_xacts;", copia):
-        raise Error("La copia contiene transacciones preparadas")
-    auditar(bd, nodo, copia)
-    reconciliar(nodo, copia)
-    # La barrera sobrevive a fallos posteriores al comienzo de la sustitución.
-    marca = ESTADO / "mantenimiento"
-    with marca.open("x", encoding="utf-8") as salida:
-        salida.write(f"{nodo} {cont} {diario}\n")
-        salida.flush()
-        os.fsync(salida.fileno())
-    resultado = subprocess.run(
-        [os.environ.get("SIGTEC_BASH_EXE", "bash"),
-         (RAIZ / "scripts/respaldos/sustituir_validado.sh").as_posix(), nodo, cont],
-        check=False,
-    ).returncode
-    if resultado:
-        raise Error(f"Sustitución interrumpida. Revisar {diario} y conservar {marca}")
-    marca.unlink()
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="accion", required=True)
-    for modo in ("inicializar", "listar", "pendientes", "desconocidas", "auditar"):
+    for modo in ("listar", "pendientes", "desconocidas", "auditar"):
         sub.add_parser(modo)
+    sub.add_parser("inicializar").add_argument("--actualizar-configuracion", action="store_true")
     sub.add_parser("estado").add_argument("id")
     sub.add_parser("resolver").add_argument("id", help="UUID o todos")
+    sub.add_parser("registro")
+    dp = sub.add_parser("datos-pitr")
+    dp.add_argument("nodo", choices=NODOS)
+    dp.add_argument("objetivo")
+    f = sub.add_parser("validar-fin-pitr")
+    f.add_argument("objetivo")
+    f.add_argument("fin")
     m = sub.add_parser("mantenimiento")
     m.add_argument("datos", nargs=5)
     m.add_argument("--confirmar", required=True)
     m.add_argument("--escrituras-detenidas", action="store_true")
+    r = sub.add_parser("resincronizar")
+    r.add_argument("--confirmar", required=True)
+    r.add_argument("--escrituras-detenidas", action="store_true")
+    r = sub.add_parser("recuperacion")
+    r.add_argument("modo", choices=("estado", "reanudar", "original", "cancelar"))
+    r.add_argument("--confirmar")
     c = sub.add_parser("crear")
     c.add_argument("usuario")
     c.add_argument("campus")
@@ -495,16 +468,28 @@ def main():
     c.add_argument("--sin-salto", action="store_true", help="Quitar el Enter terminal de la clave")
     args = parser.parse_args()
     try:
+        if args.accion == "validar-fin-pitr":
+            fin = re.sub(r"([+-]\d{2})$", r"\1:00", args.fin)
+            objetivo = re.sub(r"([+-]\d{2})$", r"\1:00", args.objetivo)
+            if fecha_pitr(objetivo) <= fecha_pitr(fin):
+                raise Error("El objetivo debe ser posterior al fin del respaldo físico")
+            return 0
         with bloquear(), contextlib.closing(conectar()) as bd:
-            if args.accion in ("crear", "inicializar", "resolver", "mantenimiento") and (ESTADO / "mantenimiento").exists():
-                raise Error("Mantenimiento interrumpido: revise .sigtec/mantenimiento y su diario")
+            if args.accion in ("crear", "inicializar", "resolver", "mantenimiento", "resincronizar") and administracion.MARCA.exists():
+                raise Error("Mantenimiento interrumpido: consulte recuperacion estado")
             if args.accion == "crear":
+                instalacion.validar(bd, permitir_detenidos=(args.campus.lower(),))
                 crear(bd, args)
             elif args.accion == "inicializar":
-                orden = (RAIZ / "sql/transacciones/01_comprobantes.sql").read_text(encoding="utf-8")
+                instalacion.inicializar(bd, auditar, args.actualizar_configuracion)
+            elif args.accion == "registro":
                 for nodo in NODOS:
-                    pg(nodo, orden)
-                    print(f"{nodo} inicializado")
+                    print(json.dumps(dict(instalacion.registro(bd, nodo), nodo=nodo)))
+            elif args.accion == "datos-pitr":
+                ts = fecha_pitr(args.objetivo).strftime("%Y-%m-%d %H:%M:%S.%f+00")
+                meta = instalacion.metadatos_pitr(bd, args.nodo)
+                datos = [meta[k] for k in ("respaldos", "wal", "imagen", "usuario", "base", "sistema")]
+                sys.stdout.buffer.write(("\n".join((*datos, ts, uuid.uuid4().hex[:16])) + "\n").encode("utf-8"))
             elif args.accion in ("listar", "pendientes"):
                 listar(bd, args.accion == "pendientes")
             elif args.accion == "estado":
@@ -515,14 +500,19 @@ def main():
                     raise Error("\n".join(problemas))
                 print("Sin transacciones preparadas desconocidas")
             elif args.accion == "auditar":
+                instalacion.validar(bd)
                 auditar(bd)
                 print("Sin transacciones pendientes ni contradicciones")
-            elif args.accion == "mantenimiento":
-                mantenimiento(bd, args)
+            elif args.accion in ("mantenimiento", "resincronizar"):
+                administracion.inicio(bd, args, auditar, reconciliar)
+            elif args.accion == "recuperacion":
+                administracion.recuperar(bd, args, auditar, reconciliar)
             elif args.id != "todos":
+                instalacion.validar(bd, permitir_detenidos=NODOS)
                 if resolver(bd, args.id) not in FINAL:
                     return 1
             else:
+                instalacion.validar(bd, permitir_detenidos=NODOS)
                 errores = []
                 for fila in bd.execute("SELECT id FROM operacion WHERE estado NOT IN (?,?)", FINAL).fetchall():
                     try:
@@ -539,6 +529,17 @@ def main():
             print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     return 0
+
+
+def fecha_pitr(valor):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})", valor):
+        raise Error("Indique fecha ISO 8601 con zona explícita")
+    if not valor.endswith("Z") and (int(valor[-5:-3]) > 23 or int(valor[-2:]) > 59):
+        raise Error("Zona horaria inválida")
+    try:
+        return datetime.fromisoformat(valor.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise Error("Fecha objetivo inválida") from None
 
 
 if __name__ == "__main__":

@@ -32,27 +32,21 @@ fallo_copia() {
 
 aislar() {
   (( $# == 4 || $# == 6 )) || error "$uso"
-  local id=$2 objetivo=$3 timeline=$4 espera=120 archivo img ruta ts estado
+  local id=$2 objetivo=$3 timeline=$4 espera=120 archivo img ruta ts estado salida
+  local campos=()
   n=$1
   if (( $# == 6 )); then
     [[ $5 == --timeout ]] || error "$uso"
     segundos "$6"; espera=$6
   fi
-  [[ $objetivo =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[T\ ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})$ ]] ||
-    error 'Indique fecha ISO 8601 con zona explícita'
+  nodo_valido "$n"; id_valido "$id"
   [[ $timeline =~ ^[1-9][0-9]{0,9}$ ]] && (( timeline <= 4294967295 )) || error 'Timeline inválida'
-  ruta=$(ruta_respaldo "$n" fisicos "$id")
-  archivo=$(montaje "$n" /wal_archive)
-  img=$(imagen "$n")
-  usr=$(propietario "$n")
-  db=$(base "$n")
-  sistema=$(identidad "$n")
-  [[ $sistema =~ ^[0-9]+$ ]] || error 'Identidad de clúster inválida'
-  ts=$(pg "$n" -v objetivo="$objetivo" <<'SQL'
-SELECT to_char(:'objetivo'::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US"+00"');
-SQL
-)
-  [[ -n $ts ]] || error 'Fecha objetivo inválida'
+  salida=$("${PYTHON[@]}" "$COORDINADOR" datos-pitr "$n" "$objetivo")
+  mapfile -t campos <<<"$salida"
+  [[ ${#campos[@]} == 8 ]] || error 'Registro PITR incompleto'
+  ruta="${campos[0]}/fisicos/$id"
+  archivo=${campos[1]} img=${campos[2]} usr=${campos[3]} db=${campos[4]} sistema=${campos[5]} ts=${campos[6]}
+  cont="sigtec-pitr-${campos[7]}"
   local datos=(--mount "type=bind,source=$ruta,target=/base,readonly"
                --mount "type=bind,source=$archivo,target=/archivo,readonly")
   local meta
@@ -67,7 +61,8 @@ SQL
     grep -Fxq estado=verificado manifiesto
     [[ $(cat datos/PG_VERSION) == 16 ]]
     [[ -d datos/pg_tblspc && -z $(ls -A datos/pg_tblspc) ]]
-    [[ $(pg_controldata datos | awk -F ": *" "/^Database system identifier:/ {print \$2}") == "$2" ]]
+    [[ $(pg_controldata datos | awk -F ": *" "/^Database system identifier:/ {print \$2}") == "$2" ]] ||
+      { echo "El control nativo del respaldo contradice la identidad registrada" >&2; exit 1; }
     tli=$(awk "/^START TIMELINE:/ {print \$3}" datos/backup_label)
     grep -Fxq "timeline=$tli" manifiesto
     (( tli <= $3 ))
@@ -78,12 +73,8 @@ SQL
     sed -n "s/^fin=//p" manifiesto
   ' -- "$n" "$sistema" "$timeline" "$db" "$usr") || error 'Respaldo o archivo WAL incompatible con el nodo, el clúster o la timeline'
   [[ -n $meta ]] || error 'Falta la hora de finalización del respaldo'
-  [[ $(pg "$n" -v objetivo="$ts" -v fin="$meta" <<'SQL'
-SELECT :'objetivo'::timestamptz > :'fin'::timestamptz;
-SQL
-) == t ]] || error 'El objetivo debe ser posterior al fin del respaldo físico'
+  "${PYTHON[@]}" "$COORDINADOR" validar-fin-pitr "$ts" "$meta"
 
-  cont="sigtec-pitr-$(docker exec "pg-$n" cat /proc/sys/kernel/random/uuid | tr -d '-' | cut -c1-16)"
   [[ $cont =~ ^sigtec-pitr-[a-f0-9]{16}$ ]] || error 'Identificador de copia inválido'
   local vol="$cont-datos" montado
   montado="type=volume,source=$vol,target=/var/lib/postgresql/data"
@@ -115,7 +106,8 @@ SQL
       objetivo_confirmado || fallo_copia 'La pausa no corresponde al fin de la recuperación'
       [[ $(consulta_pitr 'SELECT system_identifier FROM pg_control_system()') == "$sistema" ]] || fallo_copia 'Clúster recuperado inesperado'
       [[ $(consulta_pitr "SELECT coalesce(sig.fn_esquema_local(),'central')") == "$n" ]] || fallo_copia 'Identidad SIG-TEC inesperada'
-      consulta_pitr "SELECT 'PITR pausado: LSN=' || pg_last_wal_replay_lsn() || ', último commit=' || pg_last_xact_replay_timestamp()" >&2
+      consulta_pitr "SELECT 'PITR pausado: LSN=' || pg_last_wal_replay_lsn() ||
+        ', último commit=' || coalesce(pg_last_xact_replay_timestamp()::text,'sin commit adicional reproducido')" >&2
       printf '%s\n' "$cont"
       return
     fi
@@ -146,11 +138,10 @@ sustituir() {
   [[ $# == 5 && $3 == --confirmar && $1 == "$4" && $5 == --escrituras-detenidas ]] || error "$uso"
   leer_copia "$2"
   [[ $1 == "$n" ]] || error 'Nodo distinto al de la copia PITR'
-  salud
-  [[ $(identidad "$n") == "$sistema" ]] || error 'La identidad activa cambió desde la recuperación'
   [[ $(consulta_pitr 'SELECT pg_is_in_recovery()') == f ]] || error 'Promueva la copia antes de continuar'
-  mkdir -p "$RAIZ/.sigtec/evidencia"
-  diario=$(mktemp "$RAIZ/.sigtec/evidencia/sustituir-$n-XXXXXXXX.log")
+  local evidencia=${SIGTEC_EVIDENCIA:-"$RAIZ/.sigtec/evidencia"}
+  mkdir -p "$evidencia"
+  diario=$(mktemp "$evidencia/sustituir-$n-XXXXXXXX.log")
   info "Diario: $diario"
   local ruta_diario=$diario
   if [[ ${OSTYPE:-} == msys* ]]; then ruta_diario=$(cygpath -w "$diario"); fi

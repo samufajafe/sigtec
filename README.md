@@ -74,7 +74,8 @@ Ejecute estos comandos desde Git Bash o Bash en la raíz del repositorio.
 
 ```bash
 docker compose up -d --wait                         # use el proyecto Compose original
-bash scripts/recuperar_2pc.sh inicializar           # idempotente para los seis nodos
+bash scripts/recuperar_2pc.sh inicializar           # registra el diario y los seis clústeres
+bash scripts/recuperar_2pc.sh registro
 bash scripts/recuperar_2pc.sh pendientes
 bash scripts/recuperar_2pc.sh resolver todos
 bash scripts/respaldos/respaldo_logico.sh todos
@@ -86,9 +87,12 @@ bash scripts/respaldos/respaldo_fisico.sh todos
 bash scripts/respaldos/respaldo_fisico.sh sancarlos --verificar "$ID_FISICO"
 bash scripts/respaldos/recuperar_pitr.sh aislar sancarlos "$ID_FISICO" "$FECHA_ISO_CON_ZONA" "$TIMELINE"
 bash scripts/respaldos/resincronizar_nodo.sh --verificar
+bash scripts/respaldos/inventario.sh
 ```
 
-Los respaldos imprimen `nodo id`. Elija el ID, una fecha posterior al respaldo físico con WAL disponible y la timeline registrada. La recuperación se detiene para validar los datos en un contenedor aislado. La promoción y la sustitución se solicitan por separado en una ventana de mantenimiento.
+Los respaldos imprimen `nodo id`. Elija el ID, una fecha posterior al respaldo físico con WAL disponible y la timeline registrada. Con el registro de instalación disponible, PITR puede aislar una copia con el nodo original detenido. Promueva y sustituya por separado durante mantenimiento. La sustitución y la resincronización bloquean conexiones ordinarias hasta concluir su validación.
+
+Conserve el directorio de estado original. `SIGTEC_ESTADO` permite definirlo antes de vincular por primera vez el despliegue. Un directorio vacío o ajeno no puede administrar nodos ya vinculados. Si se interrumpe el mantenimiento, consulte `bash scripts/recuperar_2pc.sh recuperacion estado` y use `reanudar --confirmar <nodo>` según la guía.
 
 Los comandos de operación, la preparación de un laboratorio identificado para las pruebas y la recuperación de incidentes están en [Transacciones, respaldos y recuperación](docs/04_transacciones_respaldos.md). Consulte también el [informe integrado](docs/05_informe_final.md) y el [guion del video](docs/06_guion_video.md).
 

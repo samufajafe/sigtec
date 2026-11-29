@@ -70,13 +70,15 @@ Los dumps personalizados recuperan una base o un esquema y sus dependencias. Un 
 
 ### Sustitución y vuelta a operación
 
-Para PITR se restaura un respaldo físico, se reproduce el WAL hasta una hora con zona explícita y se inspecciona la copia pausada. El operador puede promoverla y solicitar la sustitución con las escrituras detenidas. El script audita 2PC y roles, conserva una copia del volumen original y ajusta la secuencia local para evitar reutilizar IDs detectables. La replicación lógica vuelve a copiar las capas desde sus propietarios y los estilos desde el central. Las comprobaciones incluyen contenido con SHA-256, slots y workers activos, y continuidad del archivo WAL en la nueva timeline.
+Para PITR se restaura un respaldo físico, se reproduce el WAL hasta una hora con zona explícita y se inspecciona la copia pausada. El registro de instalación permite hacerlo aunque el original esté detenido. El operador puede promoverla y solicitar la sustitución durante una ventana protegida mediante HBA. El coordinador audita 2PC y roles, conserva una copia verificada del volumen original y registra la etapa de sustitución para reanudarla tras una interrupción. La secuencia local conserva el máximo verificable. La replicación lógica vuelve a copiar las capas desde sus propietarios y los estilos desde el central. Las comprobaciones incluyen contenido con SHA-256, slots y workers activos y continuidad de WAL.
 
 Comandos y recuperación de incidentes. [Transacciones, respaldos y recuperación](04_transacciones_respaldos.md).
 
 ## 7. Pruebas, resultados y demostración (Justin · 10 %)
 
-Samuel documentó pruebas del complemento con Qt fuera de pantalla y pruebas de los estilos. Gabo documentó las pruebas de replicación y sus resultados durante su desarrollo. La sesión de integración de este módulo ejecutó su propia batería de pruebas con PostgreSQL 16 + PostGIS 3.4 en Windows, sobre un proyecto Compose de laboratorio identificado.
+Samuel documentó pruebas del complemento con Qt fuera de pantalla y pruebas de los estilos. Gabo documentó las pruebas de replicación y sus resultados durante su desarrollo. Las validaciones de Justin se ejecutaron con PostgreSQL 16 + PostGIS 3.4 en Windows, sobre un proyecto Compose de laboratorio identificado.
+
+### Primera iteración
 
 La prueba original de Gabo pasó 93 comprobaciones en modo completo y 33 en modo rápido. El envoltorio de integración pasó 22 comprobaciones y verificó las cuentas demo de los cinco campus, las vistas, el contenido de datos y estilos y la auditoría 2PC. Los respaldos de los seis nodos se generaron y verificaron en el laboratorio. Se restauraron una base completa, las dependencias de un esquema geográfico y los objetos globales en entornos aislados.
 
@@ -86,13 +88,21 @@ El simulacro del central pasó 16 comprobaciones. El central se recuperó en la 
 
 La suite final 2PC pasó 37 comprobaciones. Validó el inicio de sesión de editores y usuarios de consulta, la reversión tras indisponibilidad del campus y las recuperaciones a partir de caídas antes y después de registrar una decisión. La pérdida simulada de respuesta se resolvió con el comprobante central sin modificar COMMIT. La auditoría terminó sin transacciones pendientes.
 
+### Segunda iteración
+
+La recuperación de San Carlos alcanzó el objetivo con el servidor original detenido y conservó el SHA-256 del volumen original durante el aislamiento. Tras simular una transferencia parcial, el operador reanudó la sustitución desde el diario y la instancia arrancó con la barrera HBA activa. Se reconstruyeron las réplicas, se comprobó la presencia de A y la ausencia de B en los seis nodos, y San Carlos archivó WAL en la timeline 4.
+
+La auditoría bloqueó tanto un central como un campus recuperados a un instante anterior a un COMMIT 2PC por faltar sus comprobantes. Las verificaciones de concurrencia rechazaron diarios no autorizados y una preparación tardía después de ROLLBACK. Se conservaron las decisiones históricas.
+
+Las comprobaciones de barrera y concurrencia cerraron sesiones ordinarias, rechazaron conexiones nuevas, mantuvieron la protección tras terminar el coordinador y restauraron el acceso del editor después de validar. Las regresiones reportaron 25 comprobaciones de respaldos, 37 de 2PC, 13 de PITR aislado y 22 de integración. Dentro de la integración, las suites de Gabo pasaron 93 comprobaciones en modo completo y 33 en modo rápido. [Evidencias y comandos](04_transacciones_respaldos.md#evidencias-de-la-segunda-iteración).
+
 La ejecución de las pruebas PyQGIS sin interfaz y la comprobación visual del complemento quedan pendientes en un equipo con QGIS. Los resultados históricos de Samuel se detallan en su módulo. [Pruebas del complemento](03_plugin_y_estilos.md#6-pruebas).
 
 La demostración prevista presenta la arquitectura, un inicio de sesión y una edición por QGIS, la propagación del cambio, los respaldos verificados, el objetivo PITR y una transacción recuperada. El guion distribuye estas acciones en diez minutos. [Guion de demostración](06_guion_video.md).
 
 ## 8. Limitaciones y conclusiones
 
-Las copias lógicas y físicas por nodo tienen puntos propios de consistencia. Un PITR de un campus puede revertir su historia sin revertir la de los otros propietarios. La sustitución requiere detener escrituras, conservar evidencia de la topología y conciliar credenciales si el objetivo precede a un cambio de autenticación. El 2PC depende de su registro durable, de la disponibilidad de cada participante y de la conservación de sus comprobantes. Una transacción preparada puede mantener bloqueos hasta que se resuelva.
+Las copias lógicas y físicas por nodo tienen puntos propios de consistencia. Un PITR de un campus puede revertir su historia sin revertir la de los otros propietarios. Cuando la evidencia del original resulta insuficiente, la copia puede quedar aislada hasta conciliar las credenciales, las decisiones 2PC y el máximo de los IDs. El 2PC depende de su registro durable, de la disponibilidad de cada participante y de la conservación de sus comprobantes. Una transacción preparada puede mantener bloqueos hasta que se resuelva.
 
 SIG-TEC permite consultar datos de todo el TEC desde cada sede y mantiene el control de escritura en el campus propietario. La recuperación combina WAL para la historia de un nodo y replicación lógica para volver a construir las copias de consulta. El caso de usuarios exige una garantía distinta y usa una decisión durable para coordinar el central y el rol del campus.
 

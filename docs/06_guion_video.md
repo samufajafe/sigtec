@@ -14,7 +14,7 @@ Ejecute con antelación las pruebas completas de respaldos, recuperación e inte
 | 02:30–04:00 | Mapa y tabla de atributos QGIS | Editar un punto del campus local y guardar. Mostrar la persistencia y la restricción al intentar modificar un punto de otro campus. Seleccionar una capa poligonal y mencionar el área calculada. |
 | 04:00–05:00 | Terminal y QGIS | Consultar el ID editado en el central y en otro campus. Mostrar el estilo vigente y explicar los dos niveles geográficos y la suscripción de estilos independiente. |
 | 05:00–06:30 | Terminal con manifiestos y log de respaldos | Mostrar `base.dump`, el resultado SHA-256 y las líneas de `pg_verifybackup`. Presentar un segmento rotado y su presencia en el directorio por identidad, junto con `pg_stat_archiver`. |
-| 06:30–08:15 | Evidencia PITR y mapa | Mostrar que el respaldo precedió a A, que la fecha objetivo se tomó entre A y B y que el objetivo alcanzado dejó A presente y B ausente. Mostrar la nueva timeline, el volumen original preservado y la convergencia de datos y estilos. |
+| 06:30–08:15 | Evidencia PITR y mapa | Mostrar el original detenido, el objetivo entre A y B y el resultado en la copia. Mostrar el estado de transferencia interrumpida y la recuperación antes de abreviar con el resultado de convergencia. |
 | 08:15–09:30 | Terminal 2PC | Mostrar dos preparados antes de decidir y el rollback de la prueba D. Después mostrar el caso F o G, con COMMIT durable, un comprobante central y un campus preparado, seguido por ambos participantes confirmados. |
 | 09:30–10:00 | Resumen de pruebas | Mostrar PASS/FAIL y pruebas de QGIS que se hayan ejecutado. Explicar el alcance de PITR por nodo y el papel del diario en 2PC. |
 
@@ -49,3 +49,5 @@ docker exec pg-sancarlos psql -X -U postgres -d sigtec -c \
 ```
 
 Para consultar en vivo el caso F de la sesión, use `bash scripts/recuperar_2pc.sh estado f920485cb54f4cf9abee3c80c14995f0`. Contraste la salida con el estado intermedio del log, donde el central ya tenía comprobante y San Carlos seguía preparado.
+
+Para mostrar la segunda iteración, abra `.sigtec/evidencia/auditoria-2/pitr-offline.log` y `pitr-interrupciones-verificado.log`. Seleccione la línea del original detenido, los dos SHA-256 iguales, `TRANSFER_IN_PROGRESS`, el rechazo HBA de un editor y `COMPLETED`. Estas operaciones se ejecutaron antes de grabar. En el video basta recorrer las evidencias y consultar A y B en vivo con sus IDs `3000000117` y `3000000118`.

@@ -36,9 +36,10 @@ propietario() {
 }
 base() { docker exec "pg-$1" bash -c 'printf "%s\n" "$POSTGRES_DB"'; }
 salud() {
-  local n
+  local n estado
   for n in "${NODOS[@]}"; do
-    [[ $(docker inspect -f '{{.State.Health.Status}}' "pg-$n") == healthy ]] || error "pg-$n no está healthy"
+    estado=$(docker inspect -f '{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' "pg-$n")
+    [[ $estado == 'true|healthy' ]] || error "pg-$n no está en ejecución y healthy ($estado)"
   done
 }
 listar() {

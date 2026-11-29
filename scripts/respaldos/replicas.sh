@@ -150,12 +150,21 @@ verificar_replicas() {
     sleep 2
   done
   (( completo )) || error 'Suscripciones/slots sin estado activo y tablas listas'
-  ref=$(huella_geo central)
-  [[ $(wc -l <<<"$ref") == 40 ]] || error 'Se esperaban 40 tablas geográficas'
-  estilos=$(huella_estilos central)
+  local divergentes geo est
+  while :; do
+    divergentes=()
+    ref=$(huella_geo central)
+    [[ $(wc -l <<<"$ref") == 40 ]] || error 'Se esperaban 40 tablas geográficas'
+    estilos=$(huella_estilos central)
+    for n in "${CAMPUS[@]}"; do
+      geo=$(huella_geo "$n"); est=$(huella_estilos "$n")
+      if [[ $geo != "$ref" || $est != "$estilos" ]]; then divergentes+=("$n"); fi
+    done
+    (( ${#divergentes[@]} == 0 )) && break
+    (( SECONDS < espera )) || error "Contenido geográfico o estilos divergentes: ${divergentes[*]}"
+    sleep 2
+  done
   for n in "${NODOS[@]}"; do
-    [[ $(huella_geo "$n") == "$ref" ]] || error "Contenido geográfico divergente: $n"
-    [[ $(huella_estilos "$n") == "$estilos" ]] || error "Estilos divergentes: $n"
     errores=$(errores_suscripciones "$n" 'NULL')
     [[ $errores == "${errores_antes[i]}" ]] ||
       error "Cambió el contador de aplicación/copia en $n. Antes: ${errores_antes[i]}. Ahora: $errores"

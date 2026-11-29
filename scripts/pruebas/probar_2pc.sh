@@ -22,7 +22,11 @@ usuario() { sql central "SELECT count(*) FROM auth.usuario WHERE username='$1' A
 rol() { sql sancarlos "SELECT count(*) FROM pg_roles WHERE rolname='$1' AND rolcanlogin AND pg_has_role(oid,'sigtec_lectura','MEMBER')"; }
 preparada() { sql "$1" "SELECT count(*) FROM pg_prepared_xacts WHERE gid='sigtec:$2:$1'"; }
 id_de() { awk '/^Transacci/ {print $2; exit}' <<<"$1"; }
-decidida() { bash "$rec" estado "$1" | grep -Fq "\"decision\": \"$2\""; }
+decidida() {
+  local salida
+  salida=$(bash "$rec" estado "$1") || return 1
+  grep -Fq "\"decision\": \"$2\"" <<<"$salida"
+}
 # psql no interpola variables con -c SQL. La prueba de autenticación utiliza
 # un script por stdin en Docker y un secreto separado en el entorno local.
 validar_login() {
